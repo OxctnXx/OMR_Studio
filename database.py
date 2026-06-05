@@ -1042,7 +1042,7 @@ def delete_record(record_id):
     conn.close()
 
 
-def update_record_student_info(record_id, name, student_id, grade, department):
+def update_record_student_info(record_id, name, student_id, grade, department, student_user_id=None):
     conn = get_db_connection()
     row = conn.execute(
         "SELECT ocr_json FROM recognition_records WHERE id = ?",
@@ -1061,16 +1061,114 @@ def update_record_student_info(record_id, name, student_id, grade, department):
         "grade": grade,
         "department": department,
     }
+    if student_user_id is None:
+        conn.execute(
+            """
+            UPDATE recognition_records
+            SET name = ?, student_id = ?, grade = ?, department = ?, ocr_json = ?
+            WHERE id = ?
+            """,
+            (name, student_id, grade, department, json.dumps(ocr_payload, ensure_ascii=False), record_id),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE recognition_records
+            SET name = ?, student_id = ?, grade = ?, department = ?, ocr_json = ?,
+                student_user_id = ?
+            WHERE id = ?
+            """,
+            (
+                name,
+                student_id,
+                grade,
+                department,
+                json.dumps(ocr_payload, ensure_ascii=False),
+                student_user_id,
+                record_id,
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def update_record_objective_answers(record_id, student_answers, answer_key):
+    answer_lookup = {}
+    for key, value in (answer_key or {}).items():
+        try:
+            answer_lookup[int(key)] = value
+        except (TypeError, ValueError):
+            continue
+
+    normalized_answers = {}
+    for key, value in (student_answers or {}).items():
+        try:
+            question_number = int(key)
+        except (TypeError, ValueError):
+            continue
+        normalized_answers[question_number] = None if value in {"", None} else str(value).strip()
+
+    correct_count = 0
+    wrong_count = 0
+    unanswered_count = 0
+    for question_number, correct_answer in answer_lookup.items():
+        given_answer = normalized_answers.get(question_number)
+        if given_answer in {None, ""}:
+            unanswered_count += 1
+        elif str(given_answer) == str(correct_answer):
+            correct_count += 1
+        else:
+            wrong_count += 1
+
+    total = len(answer_lookup)
+    objective_score = round((correct_count / total) * 100, 1) if total else 0.0
+
+    conn = get_db_connection()
+    row = conn.execute(
+        "SELECT objective_score FROM recognition_records WHERE id = ?",
+        (record_id,),
+    ).fetchone()
+    if not row:
+        conn.close()
+        return False
+
+    manual_score = float(row["objective_score"] or 0)
+    total_score = round(objective_score + manual_score, 1)
     conn.execute(
         """
         UPDATE recognition_records
-        SET name = ?, student_id = ?, grade = ?, department = ?, ocr_json = ?
+        SET total = ?, correct = ?, wrong = ?, unanswered = ?, score = ?,
+            total_score = ?, answers_json = ?
         WHERE id = ?
         """,
-        (name, student_id, grade, department, json.dumps(ocr_payload, ensure_ascii=False), record_id),
+        (
+            total,
+            correct_count,
+            wrong_count,
+            unanswered_count,
+            objective_score,
+            total_score,
+            json.dumps({str(key): value for key, value in normalized_answers.items()}, ensure_ascii=False),
+            record_id,
+        ),
     )
     conn.commit()
     conn.close()
+    return True
+
+
+def get_records_by_exam_id(exam_id):
+    conn = get_db_connection()
+    rows = conn.execute(
+        """
+        SELECT * FROM recognition_records
+        WHERE exam_id = ?
+        ORDER BY student_id ASC, name ASC, created_at ASC, id ASC
+        """,
+        (exam_id,),
+    ).fetchall()
+    conn.close()
+    return rows
 
 
 def get_user_records_by_student_id(student_id):

@@ -10,7 +10,6 @@ from flask import (
     Flask,
     flash,
     jsonify,
-    make_response,
     redirect,
     render_template,
     request,
@@ -18,6 +17,9 @@ from flask import (
     send_from_directory,
     url_for,
 )
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.worksheet.datavalidation import DataValidation
+from reportlab.lib.utils import ImageReader
 from flask_login import (
     LoginManager,
     UserMixin,
@@ -50,6 +52,7 @@ from database import (
     get_db_connection,
     get_exam,
     get_record_by_id,
+    get_records_by_exam_id,
     get_exam_score_distribution,
     get_exam_statistics,
     get_exam_summary,
@@ -65,6 +68,7 @@ from database import (
     save_recognition_record,
     update_exam,
     update_objective_score,
+    update_record_objective_answers,
     update_record_student_info,
     update_subjective_grading,
     update_template,
@@ -418,12 +422,525 @@ def build_answer_rows(student_answers, answer_key):
         rows.append(
             {
                 "question_number": question_number,
-                "student_answer": student_answer or "",
+                "student_answer": "오답처리" if student_answer == "__MANUAL_WRONG__" else student_answer or "",
                 "correct_answer": correct_answer or "",
                 "status": status,
             }
         )
     return rows
+
+
+def safe_filename_part(value, fallback="report"):
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in str(value or "").strip())
+    cleaned = "_".join(part for part in cleaned.split("_") if part)
+    return (cleaned[:80] or fallback).strip("_") or fallback
+
+
+def is_blank_cell(value):
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() == ""
+
+
+def text_cell(value):
+    if is_blank_cell(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def float_cell(value):
+    if is_blank_cell(value):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def int_cell(value):
+    number = float_cell(value)
+    if number is None:
+        return None
+    return int(number)
+
+
+def first_row_value(row, *names):
+    for name in names:
+        if name in row and not is_blank_cell(row.get(name)):
+            return row.get(name)
+    return None
+
+
+def normalize_grading_status(value, default="ungraded"):
+    text = text_cell(value).lower().replace(" ", "")
+    if not text:
+        return default
+    correct_values = {"correct", "right", "o", "1", "true", "정답", "맞음", "맞음처리"}
+    wrong_values = {"wrong", "incorrect", "x", "0", "false", "오답", "틀림", "틀림처리"}
+    unanswered_values = {"unanswered", "blank", "empty", "미응답", "무응답", "공란"}
+    ungraded_values = {"ungraded", "pending", "미채점", "보류"}
+    if text in correct_values:
+        return "correct"
+    if text in wrong_values:
+        return "wrong"
+    if text in unanswered_values:
+        return "unanswered"
+    if text in ungraded_values:
+        return "ungraded"
+    return default
+
+
+def status_label(status):
+    return {
+        "correct": "정답",
+        "wrong": "오답",
+        "unanswered": "미응답",
+        "ungraded": "미채점",
+    }.get(status or "", status or "-")
+
+
+def display_fields(view):
+    fields = view.get("ocr", {}).get("fields", {}) or {}
+    return {
+        "name": fields.get("name") or view.get("name") or "",
+        "student_id": fields.get("student_id") or view.get("student_id") or "",
+        "department": fields.get("department") or view.get("department") or "",
+        "grade": fields.get("grade") or view.get("grade") or "",
+    }
+
+
+def record_views_for_export(rows):
+    views = []
+    answer_key_cache = {}
+    for row in rows:
+        view = record_view_model(row)
+        exam_id = view.get("exam_id")
+        if exam_id:
+            if exam_id not in answer_key_cache:
+                exam_row = get_exam(exam_id)
+                answer_key_cache[exam_id] = (
+                    parse_answer_key_json(exam_row["answer_key_json"])
+                    if exam_row and exam_row.get("answer_key_json")
+                    else {}
+                )
+            view["answer_key"] = answer_key_cache[exam_id]
+            view["answer_rows"] = build_answer_rows(view["answers"], view["answer_key"])
+        views.append(view)
+    return views
+
+
+def summarize_record_views(views):
+    scores = [float(view.get("total_score") or 0) for view in views]
+    student_keys = {
+        display_fields(view).get("student_id") or f"record:{view.get('id')}"
+        for view in views
+    }
+    count = len(views)
+    return {
+        "count": count,
+        "student_count": len(student_keys),
+        "avg_score": round(sum(scores) / count, 1) if count else 0,
+        "max_score": round(max(scores), 1) if scores else 0,
+        "min_score": round(min(scores), 1) if scores else 0,
+        "avg_objective_score": round(sum(float(view.get("score") or 0) for view in views) / count, 1) if count else 0,
+        "avg_subjective_score": round(sum(float(view.get("objective_score") or 0) for view in views) / count, 1) if count else 0,
+        "avg_unanswered": round(sum(float(view.get("unanswered") or 0) for view in views) / count, 1) if count else 0,
+    }
+
+
+def subjective_question_numbers(views):
+    question_numbers = set()
+    for view in views:
+        for item in view.get("subjective_images") or []:
+            try:
+                question_numbers.add(int(item.get("question_number")))
+            except (TypeError, ValueError):
+                continue
+        for key in (view.get("subjective_results") or {}).keys():
+            try:
+                question_numbers.add(int(key))
+            except (TypeError, ValueError):
+                continue
+    return sorted(question_numbers)
+
+
+def apply_excel_sheet_style(writer, sheet_name, dropdowns=None):
+    worksheet = writer.sheets[sheet_name]
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    header_fill = PatternFill("solid", fgColor="EAF2FF")
+    header_font = Font(bold=True, color="17385D")
+    for cell in worksheet[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for column_cells in worksheet.columns:
+        letter = column_cells[0].column_letter
+        max_length = max(len(str(cell.value or "")) for cell in column_cells)
+        worksheet.column_dimensions[letter].width = min(max(max_length + 2, 12), 42)
+    for row in worksheet.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+    for dropdown in dropdowns or []:
+        column_name, values = dropdown
+        headers = [cell.value for cell in worksheet[1]]
+        if column_name not in headers:
+            continue
+        column_letter = worksheet.cell(row=1, column=headers.index(column_name) + 1).column_letter
+        validation = DataValidation(type="list", formula1=f'"{",".join(values)}"', allow_blank=True)
+        worksheet.add_data_validation(validation)
+        validation.add(f"{column_letter}2:{column_letter}5000")
+
+
+def set_excel_header_labels(writer, sheet_name, labels):
+    worksheet = writer.sheets[sheet_name]
+    for index, label in enumerate(labels, start=1):
+        worksheet.cell(row=1, column=index).value = label
+
+
+def build_grading_workbook(views, exam=None, scope_label="채점 현황"):
+    summary = summarize_record_views(views)
+    exam_title = (exam["title"] if exam else None) or (views[0].get("exam_title") if views else scope_label)
+    exported_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    summary_rows = [
+        {"항목": "시험명", "값": exam_title or scope_label},
+        {"항목": "시험 ID", "값": exam["id"] if exam else (views[0].get("exam_id") if views else "")},
+        {"항목": "템플릿", "값": (exam["template_label"] if exam and "template_label" in exam.keys() else "") or (views[0].get("template_name") if views else "")},
+        {"항목": "채점 건수", "값": summary["count"]},
+        {"항목": "응시 학생", "값": summary["student_count"]},
+        {"항목": "평균 총점", "값": summary["avg_score"]},
+        {"항목": "최고점", "값": summary["max_score"]},
+        {"항목": "최저점", "값": summary["min_score"]},
+        {"항목": "평균 객관식 점수", "값": summary["avg_objective_score"]},
+        {"항목": "평균 주관식 점수", "값": summary["avg_subjective_score"]},
+        {"항목": "평균 미응답", "값": summary["avg_unanswered"]},
+        {"항목": "내보낸 시각", "값": exported_at},
+    ]
+
+    record_columns = [
+        "Record ID",
+        "Exam ID",
+        "시험명",
+        "생성일",
+        "원본 파일",
+        "학생이름",
+        "수정사항",
+        "학번",
+        "수정사항.1",
+        "전공",
+        "수정사항.2",
+        "학년",
+        "수정사항.3",
+        "객관식 문항",
+        "정답 수",
+        "오답 수",
+        "미응답 수",
+        "객관식 점수",
+        "주관식 점수",
+        "수정사항.4",
+        "최종 점수",
+        "검토 메모",
+    ]
+    record_display_headers = [
+        "Record ID",
+        "Exam ID",
+        "시험명",
+        "생성일",
+        "원본 파일",
+        "학생이름",
+        "수정사항",
+        "학번",
+        "수정사항",
+        "전공",
+        "수정사항",
+        "학년",
+        "수정사항",
+        "객관식 문항",
+        "정답 수",
+        "오답 수",
+        "미응답 수",
+        "객관식 점수",
+        "주관식 점수",
+        "수정사항",
+        "최종 점수",
+        "검토 메모",
+    ]
+    record_rows = []
+    objective_rows = []
+    subjective_rows = []
+
+    for view in views:
+        fields = display_fields(view)
+        record_rows.append(
+            {
+                "Record ID": view.get("id"),
+                "Exam ID": view.get("exam_id"),
+                "시험명": view.get("exam_title") or view.get("subject"),
+                "생성일": view.get("created_at_display"),
+                "원본 파일": view.get("source_filename") or view.get("original_image"),
+                "학생이름": fields["name"],
+                "수정사항": "",
+                "학번": fields["student_id"],
+                "수정사항.1": "",
+                "전공": fields["department"],
+                "수정사항.2": "",
+                "학년": fields["grade"],
+                "수정사항.3": "",
+                "객관식 문항": view.get("total"),
+                "정답 수": view.get("correct"),
+                "오답 수": view.get("wrong"),
+                "미응답 수": view.get("unanswered"),
+                "객관식 점수": view.get("score"),
+                "주관식 점수": view.get("objective_score"),
+                "수정사항.4": "",
+                "최종 점수": view.get("total_score"),
+                "검토 메모": "",
+            }
+        )
+
+        for answer_row in view.get("answer_rows") or []:
+            objective_rows.append(
+                {
+                    "Record ID": view.get("id"),
+                    "학번": fields["student_id"],
+                    "이름": fields["name"],
+                    "문항": answer_row.get("question_number"),
+                    "정답": answer_row.get("correct_answer"),
+                    "인식 답안": answer_row.get("student_answer"),
+                    "수정 답안": "",
+                    "현재 상태": status_label(answer_row.get("status")),
+                    "수동 상태": "",
+                    "메모": "",
+                }
+            )
+
+        subjective_results = view.get("subjective_results") or {}
+        subjective_images = {
+            str(item.get("question_number")): item
+            for item in view.get("subjective_images") or []
+            if item.get("question_number")
+        }
+        for question_number in subjective_question_numbers([view]):
+            key = str(question_number)
+            result = subjective_results.get(key) or {}
+            image_item = subjective_images.get(key) or {}
+            subjective_rows.append(
+                {
+                    "Record ID": view.get("id"),
+                    "학번": fields["student_id"],
+                    "이름": fields["name"],
+                    "문항": question_number,
+                    "답안 이미지": image_item.get("file") or "",
+                    "현재 상태": status_label(result.get("status") or "ungraded"),
+                    "현재 점수": result.get("score") or 0,
+                    "수정 상태": "",
+                    "수정 점수": "",
+                    "코멘트": result.get("comment") or "",
+                }
+            )
+
+    instruction_rows = [
+        {"사용 방법": "Records 시트는 '학생이름 | 수정사항 | 학번 | 수정사항 | 전공 | 수정사항 | 학년 | 수정사항'처럼 인식값 바로 오른쪽 수정사항 칸에 값을 입력하는 구조입니다."},
+        {"사용 방법": "Records 시트의 주관식 점수 오른쪽 '수정사항'은 문항별 입력이 어려울 때만 사용하세요. Subjective Grading 시트의 문항별 점수가 우선 적용됩니다."},
+        {"사용 방법": "Objective Grading 시트에서는 '수정 답안'을 입력하거나 '수동 상태'에 correct/wrong/unanswered를 선택해 객관식 재채점이 가능합니다."},
+        {"사용 방법": "Subjective Grading 시트에서는 '수정 점수'와 필요 시 '수정 상태(correct/wrong/ungraded)'를 입력합니다."},
+        {"사용 방법": "Record ID와 Exam ID는 시스템 적용 기준이므로 수정하지 마세요."},
+    ]
+
+    output = BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        pd.DataFrame(summary_rows).to_excel(writer, sheet_name="Exam Summary", index=False)
+        pd.DataFrame(record_rows, columns=record_columns).to_excel(writer, sheet_name="Records", index=False)
+        pd.DataFrame(objective_rows).to_excel(writer, sheet_name="Objective Grading", index=False)
+        pd.DataFrame(subjective_rows).to_excel(writer, sheet_name="Subjective Grading", index=False)
+        pd.DataFrame(instruction_rows).to_excel(writer, sheet_name="Instructions", index=False)
+
+        apply_excel_sheet_style(writer, "Exam Summary")
+        apply_excel_sheet_style(writer, "Records")
+        set_excel_header_labels(writer, "Records", record_display_headers)
+        apply_excel_sheet_style(
+            writer,
+            "Objective Grading",
+            dropdowns=[("수동 상태", ["correct", "wrong", "unanswered"])],
+        )
+        apply_excel_sheet_style(
+            writer,
+            "Subjective Grading",
+            dropdowns=[("수정 상태", ["correct", "wrong", "ungraded"])],
+        )
+        apply_excel_sheet_style(writer, "Instructions")
+
+    output.seek(0)
+    return output
+
+
+def draw_wrapped_text(pdf, text, x, y, max_width, font_name, font_size, line_height=14):
+    pdf.setFont(font_name, font_size)
+    words = str(text or "").replace("\n", " ").split(" ")
+    lines = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        if pdf.stringWidth(candidate, font_name, font_size) <= max_width:
+            current = candidate
+            continue
+        if current:
+            lines.append(current)
+        current = word
+        while pdf.stringWidth(current, font_name, font_size) > max_width and len(current) > 1:
+            cut = len(current)
+            while cut > 1 and pdf.stringWidth(current[:cut], font_name, font_size) > max_width:
+                cut -= 1
+            lines.append(current[:cut])
+            current = current[cut:]
+    if current:
+        lines.append(current)
+    for line in lines or [""]:
+        pdf.drawString(x, y, line)
+        y -= line_height
+    return y
+
+
+def new_pdf_page(pdf, body_font):
+    pdf.showPage()
+    pdf.setFont(body_font, 10)
+    return A4[1] - 48
+
+
+def ensure_pdf_space(pdf, y, needed, body_font):
+    if y - needed < 48:
+        return new_pdf_page(pdf, body_font)
+    return y
+
+
+def draw_pdf_image(pdf, image_path, x, y, max_width, max_height, body_font):
+    if not image_path.exists():
+        return draw_wrapped_text(pdf, f"이미지 파일 없음: {image_path.name}", x, y, max_width, body_font, 9, 12)
+    try:
+        image = ImageReader(str(image_path))
+        image_width, image_height = image.getSize()
+        scale = min(max_width / image_width, max_height / image_height, 1)
+        draw_width = image_width * scale
+        draw_height = image_height * scale
+        y = ensure_pdf_space(pdf, y, draw_height + 10, body_font)
+        pdf.drawImage(image, x, y - draw_height, width=draw_width, height=draw_height, preserveAspectRatio=True, mask="auto")
+        return y - draw_height - 12
+    except Exception as exc:
+        return draw_wrapped_text(pdf, f"이미지 삽입 실패: {image_path.name} ({exc})", x, y, max_width, body_font, 9, 12)
+
+
+def build_grading_pdf(views, exam=None, scope_label="채점 현황"):
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    body_font, bold_font = get_report_pdf_fonts()
+    width, height = A4
+    y = height - 48
+    summary = summarize_record_views(views)
+    exam_title = (exam["title"] if exam else None) or (views[0].get("exam_title") if views else scope_label)
+
+    pdf.setFont(bold_font, 17)
+    y = draw_wrapped_text(pdf, f"{exam_title or scope_label} 채점 현황 리포트", 48, y, width - 96, bold_font, 17, 22)
+    y -= 6
+    pdf.setFont(body_font, 10)
+    header_lines = [
+        f"내보낸 시각: {datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        f"채점 건수: {summary['count']}건 / 응시 학생: {summary['student_count']}명",
+        f"평균 총점: {summary['avg_score']} / 최고: {summary['max_score']} / 최저: {summary['min_score']}",
+        f"평균 객관식: {summary['avg_objective_score']} / 평균 주관식: {summary['avg_subjective_score']} / 평균 미응답: {summary['avg_unanswered']}",
+    ]
+    for line in header_lines:
+        pdf.drawString(48, y, line)
+        y -= 15
+    y -= 10
+
+    for index, view in enumerate(views, start=1):
+        y = ensure_pdf_space(pdf, y, 150, body_font)
+        fields = display_fields(view)
+        pdf.setFont(bold_font, 13)
+        y = draw_wrapped_text(pdf, f"{index}. {fields['name'] or '-'} ({fields['student_id'] or '-'})", 48, y, width - 96, bold_font, 13, 17)
+        pdf.setFont(body_font, 9)
+        info_lines = [
+            f"Record ID: {view.get('id')} / 생성일: {view.get('created_at_display')}",
+            f"시험: {view.get('exam_title') or view.get('subject')} / 템플릿: {view.get('template_name') or '-'}",
+            f"학과: {fields['department'] or '-'} / 학년: {fields['grade'] or '-'}",
+            f"객관식 점수: {view.get('score')} (정답 {view.get('correct')}, 오답 {view.get('wrong')}, 미응답 {view.get('unanswered')})",
+            f"주관식 점수: {view.get('objective_score')} / 최종 점수: {view.get('total_score')}",
+            f"원본 파일: {view.get('source_filename') or view.get('original_image') or '-'}",
+        ]
+        for line in info_lines:
+            y = draw_wrapped_text(pdf, line, 56, y, width - 112, body_font, 9, 12)
+        y -= 4
+
+        answer_rows = view.get("answer_rows") or []
+        if answer_rows:
+            y = ensure_pdf_space(pdf, y, 40, body_font)
+            pdf.setFont(bold_font, 10)
+            pdf.drawString(56, y, "객관식 답안")
+            y -= 14
+            pdf.setFont(body_font, 8)
+            col_width = (width - 112) / 3
+            for answer_index, row in enumerate(answer_rows):
+                if answer_index % 3 == 0:
+                    y = ensure_pdf_space(pdf, y, 12, body_font)
+                x = 56 + (answer_index % 3) * col_width
+                text = (
+                    f"Q{int(row.get('question_number')):02d}: "
+                    f"{row.get('student_answer') or '-'} / 정답 {row.get('correct_answer') or '-'} "
+                    f"({status_label(row.get('status'))})"
+                )
+                pdf.drawString(x, y, text[:48])
+                if answer_index % 3 == 2:
+                    y -= 11
+            if len(answer_rows) % 3:
+                y -= 11
+            y -= 6
+
+        subjective_images = view.get("subjective_images") or []
+        subjective_results = view.get("subjective_results") or {}
+        if subjective_images or subjective_results:
+            y = ensure_pdf_space(pdf, y, 50, body_font)
+            pdf.setFont(bold_font, 10)
+            pdf.drawString(56, y, "주관식 답안 작성 영역")
+            y -= 15
+            for question_number in subjective_question_numbers([view]):
+                key = str(question_number)
+                image_item = next(
+                    (item for item in subjective_images if str(item.get("question_number")) == key),
+                    {},
+                )
+                result = subjective_results.get(key) or {}
+                y = ensure_pdf_space(pdf, y, 42, body_font)
+                pdf.setFont(bold_font, 9)
+                pdf.drawString(
+                    60,
+                    y,
+                    f"Q{question_number}: {status_label(result.get('status') or 'ungraded')} / {result.get('score') or 0}점",
+                )
+                y -= 12
+                if result.get("comment"):
+                    y = draw_wrapped_text(pdf, f"코멘트: {result.get('comment')}", 64, y, width - 128, body_font, 8, 11)
+                if image_item.get("file"):
+                    y = draw_pdf_image(pdf, RESULT_DIR / image_item["file"], 64, y, width - 128, 150, body_font)
+                else:
+                    y = draw_wrapped_text(pdf, "저장된 주관식 답안 이미지가 없습니다.", 64, y, width - 128, body_font, 8, 11)
+            y -= 4
+
+        pdf.setStrokeColorRGB(0.86, 0.9, 0.94)
+        pdf.line(48, y, width - 48, y)
+        y -= 18
+
+    pdf.save()
+    payload = buffer.getvalue()
+    buffer.close()
+    return payload
 
 
 def prefer_ocr_fields(raw_fields, account_fields=None, account_result=None):
@@ -502,6 +1019,39 @@ def can_access_record(record):
     if current_user.role == "admin":
         return True
     return str(record["student_user_id"] or "") == str(current_user.id) or record["student_id"] == current_user.student_id
+
+
+def exam_grading_dashboard_payload(exam_id):
+    views = record_views_for_export(get_records_by_exam_id(exam_id))
+    summary = summarize_record_views(views)
+    records = []
+    for view in views:
+        fields = display_fields(view)
+        subjective_results = view.get("subjective_results") or {}
+        subjective_questions = subjective_question_numbers([view])
+        subjective_graded = sum(
+            1
+            for question_number in subjective_questions
+            if (subjective_results.get(str(question_number)) or {}).get("status") != "ungraded"
+        )
+        records.append(
+            {
+                "record_id": view.get("id"),
+                "name": fields.get("name") or "-",
+                "student_id": fields.get("student_id") or "-",
+                "department": fields.get("department") or "-",
+                "grade": fields.get("grade") or "-",
+                "objective_score": view.get("score") or 0,
+                "subjective_score": view.get("objective_score") or 0,
+                "total_score": view.get("total_score") or 0,
+                "correct": view.get("correct") or 0,
+                "wrong": view.get("wrong") or 0,
+                "unanswered": view.get("unanswered") or 0,
+                "subjective_status": f"{subjective_graded}/{len(subjective_questions)}" if subjective_questions else "-",
+                "created_at": view.get("created_at_display") or "",
+            }
+        )
+    return {"summary": summary, "records": records}
 
 
 @app.route("/")
@@ -583,6 +1133,8 @@ def dashboard():
 
     templates = [template_view_model(row) for row in list_templates()]
     exams = [exam_view_model(row) for row in list_exams()]
+    for exam_data in exams:
+        exam_data["grading_status"] = exam_grading_dashboard_payload(exam_data["id"])
     edit_exam_id = request.args.get("edit_exam", type=int)
     edit_row = get_exam(edit_exam_id) if edit_exam_id else None
     edit_exam = exam_view_model(edit_row) if edit_row else None
@@ -887,22 +1439,7 @@ def resolve_duplicate_records():
 @admin_required
 def recognition_history():
     search = request.args.get("search", "").strip()
-    records = []
-    answer_key_cache = {}
-    for row in get_all_records_admin(search):
-        view = record_view_model(row)
-        exam_id = view.get("exam_id")
-        if exam_id:
-            if exam_id not in answer_key_cache:
-                exam_row = get_exam(exam_id)
-                answer_key_cache[exam_id] = (
-                    parse_answer_key_json(exam_row["answer_key_json"])
-                    if exam_row and exam_row.get("answer_key_json")
-                    else {}
-                )
-            view["answer_key"] = answer_key_cache[exam_id]
-            view["answer_rows"] = build_answer_rows(view["answers"], view["answer_key"])
-        records.append(view)
+    records = record_views_for_export(get_all_records_admin(search))
     return render_template("recognition_history.html", user=current_user, records=records, search=search)
 
 
@@ -1148,57 +1685,14 @@ def export_pdf(record_id):
     if not record or not can_access_record(record):
         return "Record not found", 404
 
-    view = record_view_model(record)
-    answers = view["answers"]
-    fields = view["ocr"].get("fields", {})
-
-    buffer = BytesIO()
-    pdf = canvas.Canvas(buffer, pagesize=A4)
-    body_font, bold_font = get_report_pdf_fonts()
-    width, height = A4
-    y = height - 48
-
-    pdf.setFont(bold_font, 16)
-    pdf.drawString(50, y, "OMR Grading Report")
-    y -= 28
-
-    pdf.setFont(body_font, 11)
-    lines = [
-        f"Exam: {view.get('exam_title') or view.get('subject')}",
-        f"Template: {view.get('template_name') or ''}",
-        f"Name: {fields.get('name') or view.get('name') or ''}",
-        f"Student ID: {fields.get('student_id') or view.get('student_id') or ''}",
-        f"Department: {fields.get('department') or view.get('department') or ''}",
-        f"Grade: {fields.get('grade') or view.get('grade') or ''}",
-        f"Score: {view['total_score']} (MC {view['score']} + Manual {view['objective_score']})",
-    ]
-    for line in lines:
-        pdf.drawString(50, y, line)
-        y -= 18
-
-    y -= 8
-    pdf.setFont(bold_font, 12)
-    pdf.drawString(50, y, "Recognized Answers")
-    y -= 20
-    pdf.setFont(body_font, 10)
-
-    items = sorted(((int(key), value) for key, value in answers.items()), key=lambda item: item[0])
-    for question_number, answer in items:
-        pdf.drawString(60, y, f"Q{question_number:02d}: {answer or '-'}")
-        y -= 14
-        if y < 50:
-            pdf.showPage()
-            y = height - 50
-            pdf.setFont(body_font, 10)
-
-    pdf.save()
-    payload = buffer.getvalue()
-    buffer.close()
-
-    response = make_response(payload)
-    response.headers["Content-Type"] = "application/pdf"
-    response.headers["Content-Disposition"] = f"attachment; filename=record_{record_id}.pdf"
-    return response
+    view = record_views_for_export([record])[0]
+    payload = build_grading_pdf([view], scope_label=f"record_{record_id}")
+    return send_file(
+        BytesIO(payload),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=f"record_{record_id}.pdf",
+    )
 
 
 @app.route("/export-single-xlsx/<int:record_id>")
@@ -1208,38 +1702,12 @@ def export_single_xlsx(record_id):
     if not record or not can_access_record(record):
         return "Record not found", 404
 
-    view = record_view_model(record)
-    answers = view["answers"]
-    fields = view["ocr"].get("fields", {})
-
-    summary = [
-        {
-            "Exam": view.get("exam_title") or view.get("subject"),
-            "Template": view.get("template_name"),
-            "Name": fields.get("name") or view.get("name"),
-            "Student ID": fields.get("student_id") or view.get("student_id"),
-            "Department": fields.get("department") or view.get("department"),
-            "Grade": fields.get("grade") or view.get("grade"),
-            "MC Score": view["score"],
-            "Manual Score": view["objective_score"],
-            "Total Score": view["total_score"],
-            "Created At": view["created_at_display"],
-        }
-    ]
-    answer_rows = [
-        {"Question": int(question_number), "Answer": answer}
-        for question_number, answer in sorted(answers.items(), key=lambda item: int(item[0]))
-    ]
-
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        pd.DataFrame(summary).to_excel(writer, sheet_name="Summary", index=False)
-        pd.DataFrame(answer_rows).to_excel(writer, sheet_name="Answers", index=False)
-
-    output.seek(0)
+    views = record_views_for_export([record])
+    output = build_grading_workbook(views, scope_label=f"record_{record_id}")
     return send_file(
         output,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
         download_name=f"record_{record_id}.xlsx",
     )
 
@@ -1248,47 +1716,217 @@ def export_single_xlsx(record_id):
 @login_required
 @admin_required
 def export_all_xlsx():
-    rows = [record_view_model(row) for row in get_all_records_admin("")]
-    summary = []
-    answers = []
-    for row in rows:
-        fields = row["ocr"].get("fields", {})
-        summary.append(
-            {
-                "Record ID": row["id"],
-                "Exam": row.get("exam_title") or row.get("subject"),
-                "Template": row.get("template_name"),
-                "Name": fields.get("name") or row.get("name"),
-                "Student ID": fields.get("student_id") or row.get("student_id"),
-                "Department": fields.get("department") or row.get("department"),
-                "Grade": fields.get("grade") or row.get("grade"),
-                "MC Score": row["score"],
-                "Manual Score": row["objective_score"],
-                "Total Score": row["total_score"],
-                "Created At": row["created_at_display"],
-            }
-        )
-        for question_number, answer in sorted(row["answers"].items(), key=lambda item: int(item[0])):
-            answers.append(
-                {
-                    "Record ID": row["id"],
-                    "Student ID": fields.get("student_id") or row.get("student_id"),
-                    "Question": int(question_number),
-                    "Answer": answer,
-                }
-            )
-
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        pd.DataFrame(summary).to_excel(writer, sheet_name="Records", index=False)
-        pd.DataFrame(answers).to_excel(writer, sheet_name="Answers", index=False)
-
-    output.seek(0)
+    rows = record_views_for_export(get_all_records_admin(""))
+    output = build_grading_workbook(rows, scope_label="전체 채점 기록")
     return send_file(
         output,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
         download_name="all_records.xlsx",
     )
+
+
+@app.route("/export-exam-xlsx/<int:exam_id>")
+@login_required
+@admin_required
+def export_exam_xlsx(exam_id):
+    exam = get_exam(exam_id)
+    if not exam:
+        return "Exam not found", 404
+
+    views = record_views_for_export(get_records_by_exam_id(exam_id))
+    output = build_grading_workbook(views, exam=exam, scope_label=exam["title"])
+    filename = f"exam_{exam_id}_{safe_filename_part(exam['title'])}_grading.xlsx"
+    return send_file(
+        output,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=filename,
+    )
+
+
+@app.route("/export-exam-pdf/<int:exam_id>")
+@login_required
+@admin_required
+def export_exam_pdf(exam_id):
+    exam = get_exam(exam_id)
+    if not exam:
+        return "Exam not found", 404
+
+    views = record_views_for_export(get_records_by_exam_id(exam_id))
+    payload = build_grading_pdf(views, exam=exam, scope_label=exam["title"])
+    filename = f"exam_{exam_id}_{safe_filename_part(exam['title'])}_grading.pdf"
+    return send_file(
+        BytesIO(payload),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=filename,
+    )
+
+
+@app.route("/admin/exams/<int:exam_id>/import-grading", methods=["POST"])
+@login_required
+@admin_required
+def import_exam_grading(exam_id):
+    exam = get_exam(exam_id)
+    if not exam:
+        flash("시험을 찾을 수 없습니다.", "error")
+        return redirect(url_for("dashboard"))
+
+    upload = request.files.get("grading_file")
+    if not upload or not upload.filename:
+        flash("업로드할 엑셀 파일을 선택해 주세요.", "error")
+        return redirect(request.referrer or url_for("dashboard"))
+    if not upload.filename.lower().endswith(".xlsx"):
+        flash("수정 반영은 .xlsx 파일만 지원합니다.", "error")
+        return redirect(request.referrer or url_for("dashboard"))
+
+    try:
+        sheets = pd.read_excel(upload, sheet_name=None, dtype=object)
+    except Exception as exc:
+        flash(f"엑셀 파일을 읽을 수 없습니다: {exc}", "error")
+        return redirect(request.referrer or url_for("dashboard"))
+
+    records_by_id = {int(row["id"]): row for row in get_records_by_exam_id(exam_id)}
+    answer_key = parse_answer_key_json(exam["answer_key_json"])
+    updated_info = 0
+    updated_objective = 0
+    updated_subjective = 0
+    skipped = 0
+
+    records_sheet = sheets.get("Records")
+    subjective_total_updates = {}
+    if records_sheet is not None:
+        for _, raw_row in records_sheet.iterrows():
+            record_id = int_cell(first_row_value(raw_row, "Record ID", "record_id", "기록 ID"))
+            if not record_id or record_id not in records_by_id:
+                if record_id:
+                    skipped += 1
+                continue
+
+            record = records_by_id[record_id]
+            current_view = record_view_model(record)
+            current_fields = display_fields(current_view)
+            corrected_name = first_row_value(raw_row, "수정사항", "수정 이름", "Corrected Name")
+            corrected_student_id = first_row_value(raw_row, "수정사항.1", "수정 학번", "Corrected Student ID")
+            corrected_department = first_row_value(raw_row, "수정사항.2", "수정 학과", "Corrected Department")
+            corrected_grade = first_row_value(raw_row, "수정사항.3", "수정 학년", "Corrected Grade")
+            name = text_cell(corrected_name) or current_fields["name"]
+            student_id = text_cell(corrected_student_id) or current_fields["student_id"]
+            department = text_cell(corrected_department) or current_fields["department"]
+            grade = text_cell(corrected_grade) or current_fields["grade"]
+            has_info_update = any(
+                not is_blank_cell(value)
+                for value in [corrected_name, corrected_student_id, corrected_department, corrected_grade]
+            )
+            if has_info_update:
+                account_result = upsert_student_account(student_id, name, grade, department) if student_id else None
+                student_user = account_result["user"] if account_result else None
+                update_record_student_info(
+                    record_id,
+                    name,
+                    student_id,
+                    grade,
+                    department,
+                    student_user["id"] if student_user else None,
+                )
+                records_by_id[record_id] = get_record_by_id(record_id)
+                updated_info += 1
+
+            subjective_total = float_cell(
+                first_row_value(raw_row, "수정사항.4", "수정 주관식 총점", "Corrected Subjective Total")
+            )
+            if subjective_total is not None:
+                subjective_total_updates[record_id] = max(0.0, subjective_total)
+
+    objective_sheet = sheets.get("Objective Grading")
+    objective_updates = {}
+    if objective_sheet is not None:
+        for _, raw_row in objective_sheet.iterrows():
+            record_id = int_cell(first_row_value(raw_row, "Record ID", "record_id", "기록 ID"))
+            question_number = int_cell(first_row_value(raw_row, "문항", "Question"))
+            if not record_id or record_id not in records_by_id or not question_number:
+                if record_id:
+                    skipped += 1
+                continue
+            corrected_answer = text_cell(first_row_value(raw_row, "수정 답안", "Corrected Answer"))
+            manual_status_raw = first_row_value(raw_row, "수동 상태", "Manual Status")
+            if not corrected_answer and is_blank_cell(manual_status_raw):
+                continue
+            objective_updates.setdefault(record_id, {})[question_number] = {
+                "corrected_answer": corrected_answer,
+                "manual_status": normalize_grading_status(manual_status_raw, default=""),
+            }
+
+    for record_id, updates in objective_updates.items():
+        record = records_by_id[record_id]
+        answers = parse_json_field(record, "answers_json", {})
+        for question_number, change in updates.items():
+            key = str(question_number)
+            status = change.get("manual_status")
+            corrected_answer = change.get("corrected_answer")
+            if corrected_answer:
+                answers[key] = corrected_answer
+            elif status == "correct":
+                answers[key] = answer_key.get(question_number, "")
+            elif status == "wrong":
+                current_answer = answers.get(key)
+                correct_answer = answer_key.get(question_number, "")
+                if current_answer in {"", None} or str(current_answer) == str(correct_answer):
+                    answers[key] = "__MANUAL_WRONG__"
+            elif status == "unanswered":
+                answers[key] = None
+        if update_record_objective_answers(record_id, answers, answer_key):
+            records_by_id[record_id] = get_record_by_id(record_id)
+            updated_objective += 1
+
+    subjective_sheet = sheets.get("Subjective Grading")
+    subjective_updates = {}
+    if subjective_sheet is not None:
+        for _, raw_row in subjective_sheet.iterrows():
+            record_id = int_cell(first_row_value(raw_row, "Record ID", "record_id", "기록 ID"))
+            question_number = int_cell(first_row_value(raw_row, "문항", "Question"))
+            if not record_id or record_id not in records_by_id or not question_number:
+                if record_id:
+                    skipped += 1
+                continue
+            new_score = float_cell(first_row_value(raw_row, "수정 점수", "New Score"))
+            new_status_raw = first_row_value(raw_row, "수정 상태", "New Status")
+            comment = text_cell(first_row_value(raw_row, "코멘트", "Comment"))
+            if new_score is None and is_blank_cell(new_status_raw) and not comment:
+                continue
+            subjective_updates.setdefault(record_id, {})[str(question_number)] = {
+                "score": new_score,
+                "status": normalize_grading_status(new_status_raw, default=""),
+                "comment": comment,
+            }
+
+    for record_id, total_score in subjective_total_updates.items():
+        if record_id not in subjective_updates and update_objective_score(record_id, total_score):
+            records_by_id[record_id] = get_record_by_id(record_id)
+            updated_subjective += 1
+
+    for record_id, updates in subjective_updates.items():
+        current = parse_json_field(records_by_id[record_id], "sa_result", {})
+        for question_key, change in updates.items():
+            item = current.get(question_key) or {"status": "ungraded", "score": 0, "comment": ""}
+            score = item.get("score", 0) if change["score"] is None else max(0.0, change["score"])
+            status = change["status"] or item.get("status") or ("correct" if score > 0 else "wrong")
+            current[question_key] = {
+                "status": status,
+                "score": score,
+                "comment": change["comment"] if change["comment"] else item.get("comment", ""),
+            }
+        if update_subjective_grading(record_id, current):
+            records_by_id[record_id] = get_record_by_id(record_id)
+            updated_subjective += 1
+
+    flash(
+        f"엑셀 반영 완료: 인적사항 {updated_info}건, 객관식 {updated_objective}명, 주관식 {updated_subjective}명"
+        + (f", 건너뜀 {skipped}건" if skipped else ""),
+        "success",
+    )
+    return redirect(request.referrer or url_for("exam_page", exam_id=exam_id))
 
 
 @app.route("/export-batch-results", methods=["POST"])
@@ -1297,6 +1935,22 @@ def export_all_xlsx():
 def export_batch_results():
     payload = request.get_json(force=True)
     raw_results = payload.get("raw_results", [])
+    record_ids = [
+        int(item.get("record_id"))
+        for item in raw_results
+        if str(item.get("record_id") or "").isdigit()
+    ]
+    if record_ids:
+        rows = [get_record_by_id(record_id) for record_id in record_ids]
+        rows = [row for row in rows if row]
+        views = record_views_for_export(rows)
+        output = build_grading_workbook(views, scope_label=payload.get("exam_title", "현재 배치"))
+        return send_file(
+            output,
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            as_attachment=True,
+            download_name="batch_results.xlsx",
+        )
 
     summary_rows = []
     answer_rows = []
@@ -1355,6 +2009,7 @@ def export_batch_results():
     return send_file(
         output,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
         download_name="batch_results.xlsx",
     )
 

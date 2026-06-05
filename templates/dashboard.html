@@ -279,7 +279,7 @@
 
     .exam-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+        grid-template-columns: 1fr;
         gap: 14px;
         margin-top: 18px;
     }
@@ -326,6 +326,80 @@
         display: flex;
         gap: 8px;
         flex-wrap: wrap;
+    }
+
+    .exam-status-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+        gap: 8px;
+        border-top: 1px solid #e5eef6;
+        padding-top: 10px;
+    }
+
+    .exam-status-strip span {
+        color: #627486;
+        font-size: 12px;
+        display: block;
+        margin-bottom: 2px;
+    }
+
+    .exam-status-strip strong {
+        color: #15202b;
+        font-size: 15px;
+    }
+
+    .exam-records {
+        border-top: 1px solid #e5eef6;
+        padding-top: 10px;
+    }
+
+    .exam-records summary {
+        cursor: pointer;
+        color: #17385d;
+        font-weight: 800;
+        font-size: 13px;
+    }
+
+    .exam-record-table {
+        margin-top: 10px;
+        overflow-x: auto;
+    }
+
+    .exam-record-table table {
+        width: 100%;
+        min-width: 860px;
+        border-collapse: collapse;
+        font-size: 12px;
+    }
+
+    .exam-record-table th,
+    .exam-record-table td {
+        border-bottom: 1px solid #e5eef6;
+        padding: 8px 7px;
+        text-align: left;
+        vertical-align: top;
+    }
+
+    .exam-record-table th {
+        color: #587086;
+        background: #f7fbff;
+        font-weight: 800;
+    }
+
+    .exam-empty {
+        color: #627486;
+        font-size: 13px;
+        border-top: 1px solid #e5eef6;
+        padding-top: 10px;
+    }
+
+    .inline-import-form {
+        display: inline-flex;
+        margin: 0;
+    }
+
+    .inline-import-form input[type="file"] {
+        display: none;
     }
 
     @media (max-width: 1180px) {
@@ -455,11 +529,69 @@
                 <div><strong>정답:</strong> {{ exam.answer_key_preview }}</div>
                 {% if exam.description %}<div><strong>설명:</strong> {{ exam.description }}</div>{% endif %}
             </div>
+            {% set status = exam.grading_status.summary %}
+            <div class="exam-status-strip">
+                <div><span>채점 건수</span><strong>{{ status.count }}</strong></div>
+                <div><span>응시 학생</span><strong>{{ status.student_count }}</strong></div>
+                <div><span>평균 총점</span><strong>{{ status.avg_score }}</strong></div>
+                <div><span>최고 / 최저</span><strong>{{ status.max_score }} / {{ status.min_score }}</strong></div>
+                <div><span>평균 객관식</span><strong>{{ status.avg_objective_score }}</strong></div>
+                <div><span>평균 주관식</span><strong>{{ status.avg_subjective_score }}</strong></div>
+            </div>
             <div class="exam-actions">
                 <a class="btn-main" href="{{ url_for('exam_page', exam_id=exam.id) }}"><i class="fa fa-upload"></i>채점 시작</a>
                 <a class="btn-sub" href="{{ url_for('dashboard', edit_exam=exam.id) }}"><i class="fa fa-pencil"></i>수정</a>
                 <a class="btn-sub" href="{{ url_for('download_template_pdf', template_id=exam.template_id) }}"><i class="fa fa-file-pdf-o"></i>양식 PDF</a>
+                <a class="btn-sub" href="{{ url_for('export_exam_pdf', exam_id=exam.id) }}"><i class="fa fa-file-pdf-o"></i>성적 PDF</a>
+                <a class="btn-sub" href="{{ url_for('export_exam_xlsx', exam_id=exam.id) }}"><i class="fa fa-file-excel-o"></i>채점 XLSX</a>
+                <form class="inline-import-form" method="post" action="{{ url_for('import_exam_grading', exam_id=exam.id) }}" enctype="multipart/form-data">
+                    <label class="btn-sub">
+                        <i class="fa fa-upload"></i>수정 XLSX
+                        <input type="file" name="grading_file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onchange="this.form.submit()">
+                    </label>
+                </form>
             </div>
+            {% if exam.grading_status.records %}
+            <details class="exam-records">
+                <summary>응시자 채점 현황 {{ exam.grading_status.records|length }}명</summary>
+                <div class="exam-record-table">
+                    <table>
+                        <thead>
+                        <tr>
+                            <th>학생이름</th>
+                            <th>학번</th>
+                            <th>전공</th>
+                            <th>학년</th>
+                            <th>객관식</th>
+                            <th>주관식</th>
+                            <th>총점</th>
+                            <th>정/오/미응답</th>
+                            <th>주관식 채점</th>
+                            <th>생성일</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        {% for item in exam.grading_status.records %}
+                        <tr>
+                            <td>{{ item.name }}</td>
+                            <td>{{ item.student_id }}</td>
+                            <td>{{ item.department }}</td>
+                            <td>{{ item.grade }}</td>
+                            <td>{{ item.objective_score }}</td>
+                            <td>{{ item.subjective_score }}</td>
+                            <td><strong>{{ item.total_score }}</strong></td>
+                            <td>{{ item.correct }}/{{ item.wrong }}/{{ item.unanswered }}</td>
+                            <td>{{ item.subjective_status }}</td>
+                            <td>{{ item.created_at }}</td>
+                        </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+            {% else %}
+            <div class="exam-empty">아직 이 시험에 채점된 응시자가 없습니다.</div>
+            {% endif %}
         </article>
         {% endfor %}
     </div>
